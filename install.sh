@@ -85,39 +85,73 @@ find_bundle_file() {
   return 1
 }
 
+# rewrite_paths_in_text_files <old> <new> <root>
+# Rewrites every occurrence of <old> to <new> in files under <root> that are
+# both text and contain <old>. Uses `grep -rlIF` (I = skip binaries) to find
+# candidates in one pass — much faster than walking every file with `file`.
+# Prints the count of files modified.
+rewrite_paths_in_text_files() {
+  local old="$1"
+  local new="$2"
+  local root="$3"
+  local count=0
+
+  [[ -d "${root}" ]] || { echo "0"; return 0; }
+
+  local escaped_old escaped_new
+  escaped_old="$(_sed_escape_lhs "${old}")"
+  escaped_new="$(_sed_escape_rhs "${new}")"
+
+  local f
+  while IFS= read -r f; do
+    # Skip symlinks — retarget_mason_symlinks owns them.
+    [[ -L "${f}" ]] && continue
+    # grep -I rules out most binaries, but files with no null byte in line 1 and
+    # an ELF-ish magic (e.g. gopls stripped binaries embedding paths) slip past.
+    # Second check with `file` rejects anything not reported as text.
+    file "${f}" 2>/dev/null | grep -q "text" || continue
+    sed -i "s|${escaped_old}|${escaped_new}|g" "${f}"
+    count=$((count + 1))
+  done < <(grep -rlIF --null "${old}" "${root}" 2>/dev/null | tr '\0' '\n')
+
+  echo "${count}"
+  return 0
+}
+
 # fix_mason_paths <old_data_path> <new_data_path> <mason_bin_dir>
-# Rewrites hardcoded absolute source-machine paths inside Mason wrapper scripts.
-# Only modifies text files (shell/Node wrappers); leaves binary files alone.
-# Prints the count of files modified and returns 0.
+# Back-compat shim — rewrites paths in mason/bin/ only. Tests cover this name.
 fix_mason_paths() {
+  rewrite_paths_in_text_files "$1" "$2" "$3"
+}
+
+# retarget_mason_symlinks <old_data_path> <new_data_path> <mason_root>
+# Mason bin/* are symlinks to scripts inside packages/; targets are absolute
+# paths rooted at the source user's home. Rewrite every absolute symlink whose
+# target lived inside the old mason tree so it points at the new tree.
+# Prints the count of symlinks retargeted.
+retarget_mason_symlinks() {
   local old_data_path="$1"
   local new_data_path="$2"
-  local mason_bin_dir="$3"
-  local fixed_count=0
+  local mason_root="$3"
+  local count=0
+  local old_mason="${old_data_path}/mason"
+  local new_mason="${new_data_path}/mason"
 
-  if [[ ! -d "${mason_bin_dir}" ]]; then
-    echo "0"
-    return 0
-  fi
+  [[ -d "${mason_root}" ]] || { echo "0"; return 0; }
 
-  # Escape both operands for the sed '|' delimiter to prevent injection.
-  # old_data_path comes from the manifest (bundle-sourced), new_data_path from $HOME.
-  local escaped_old escaped_new
-  escaped_old="$(_sed_escape_lhs "${old_data_path}")"
-  escaped_new="$(_sed_escape_rhs "${new_data_path}")"
+  local link target new_target
+  while IFS= read -r link; do
+    target="$(readlink "${link}")"
+    # Only retarget absolute paths that lived under the old mason tree.
+    # Relative links survive the move as-is; external absolute links (e.g. to
+    # /usr/bin/python3) are left alone because they resolve on the target too.
+    [[ "${target}" = "${old_mason}/"* ]] || continue
+    new_target="${new_mason}/${target#${old_mason}/}"
+    ln -sfn "${new_target}" "${link}"
+    count=$((count + 1))
+  done < <(find "${mason_root}" -type l 2>/dev/null)
 
-  local wrapper
-  while IFS= read -r wrapper; do
-    # Only process text files — skip ELF binaries and other non-text formats
-    if file "${wrapper}" 2>/dev/null | grep -q "text"; then
-      if grep -qF "${old_data_path}" "${wrapper}" 2>/dev/null; then
-        sed -i "s|${escaped_old}|${escaped_new}|g" "${wrapper}"
-        fixed_count=$((fixed_count + 1))
-      fi
-    fi
-  done < <(find "${mason_bin_dir}" -maxdepth 1 -type f 2>/dev/null)
-
-  echo "${fixed_count}"
+  echo "${count}"
   return 0
 }
 
@@ -447,9 +481,10 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     fi
   fi
 
-  # ─── Fix Mason wrapper script paths ─────────────────────────────────────
-  step "Fixing Mason wrapper paths"
-  MASON_BIN_DIR="${NVIM_DATA_DIR}/mason/bin"
+  # ─── Fix Mason wrapper paths and symlinks ───────────────────────────────
+  step "Fixing Mason paths and symlinks"
+  MASON_ROOT="${NVIM_DATA_DIR}/mason"
+  MASON_BIN_DIR="${MASON_ROOT}/bin"
 
   if [[ -n "${SOURCE_HOME}" ]] && [[ "${SOURCE_HOME}" != "${HOME}" ]]; then
     OLD_DATA_PATH="${SOURCE_HOME}/.local/share/nvim"
@@ -458,25 +493,14 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     [[ -n "${NEW_DATA_PATH}" ]] || die "Target data path is empty — cannot rewrite Mason wrappers"
     info "Rewriting paths: ${OLD_DATA_PATH} → ${NEW_DATA_PATH}"
 
-    FIXED_COUNT="$(fix_mason_paths "${OLD_DATA_PATH}" "${NEW_DATA_PATH}" "${MASON_BIN_DIR}")"
+    # 1. Retarget absolute symlinks (mason/bin/* → packages/*, Python venv bin/* → python)
+    RELINKED="$(retarget_mason_symlinks "${OLD_DATA_PATH}" "${NEW_DATA_PATH}" "${MASON_ROOT}")"
+    info "Retargeted ${RELINKED} symlinks"
 
-    # Also fix wrapper scripts inside packages/ (some tools nest their launchers).
-    # Uses the same sed-escape helpers for safety.
-    PACKAGES_DIR="${NVIM_DATA_DIR}/mason/packages"
-    if [[ -d "${PACKAGES_DIR}" ]]; then
-      PKG_ESCAPED_OLD="$(_sed_escape_lhs "${OLD_DATA_PATH}")"
-      PKG_ESCAPED_NEW="$(_sed_escape_rhs "${NEW_DATA_PATH}")"
-      PKG_FIXED=0
-      while IFS= read -r f; do
-        if grep -qF "${OLD_DATA_PATH}" "${f}" 2>/dev/null; then
-          sed -i "s|${PKG_ESCAPED_OLD}|${PKG_ESCAPED_NEW}|g" "${f}"
-          PKG_FIXED=$((PKG_FIXED + 1))
-        fi
-      done < <(find "${PACKAGES_DIR}" -type f \( -name "*.sh" -o -name "*.cmd" -o -name "*.bat" \) 2>/dev/null)
-      FIXED_COUNT=$((FIXED_COUNT + PKG_FIXED))
-    fi
-
-    ok "Fixed ${FIXED_COUNT} wrapper scripts"
+    # 2. Rewrite absolute paths embedded in text files (shell wrappers, Python
+    #    venv shebangs, Node launchers, etc.) across the whole mason tree.
+    FIXED_COUNT="$(rewrite_paths_in_text_files "${OLD_DATA_PATH}" "${NEW_DATA_PATH}" "${MASON_ROOT}")"
+    ok "Fixed ${FIXED_COUNT} text files; retargeted ${RELINKED} symlinks"
   else
     ok "Source and target home match — no path rewriting needed"
   fi

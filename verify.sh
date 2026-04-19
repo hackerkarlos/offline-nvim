@@ -221,15 +221,29 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     dockerfile ssh_config tmux
   )
 
+  # Parsers merged into another parser in newer nvim-treesitter versions.
+  # If the parent parser is installed, treat the inherited one as satisfied.
+  declare -A PARSER_INHERITS=(
+    [jsonc]="json"
+  )
+
   NVIM_BUILTIN_PARSER_DIR="$(_nvim_builtin_parser_dir 2>/dev/null || true)"
+
+  _parser_exists() {
+    local p="$1"
+    [[ -f "${PARSER_DIR}/${p}.so" ]] && return 0
+    [[ -n "${NVIM_BUILTIN_PARSER_DIR}" && -f "${NVIM_BUILTIN_PARSER_DIR}/${p}.so" ]] && return 0
+    return 1
+  }
 
   PARSERS_MISSING=()
   if [[ -d "${PARSER_DIR}" ]]; then
     for parser in "${EXPECTED_PARSERS[@]}"; do
-      # A parser is satisfied if it exists in the lazy dir OR the nvim built-in dir
-      if [[ ! -f "${PARSER_DIR}/${parser}.so" ]]; then
-        if [[ -n "${NVIM_BUILTIN_PARSER_DIR}" && -f "${NVIM_BUILTIN_PARSER_DIR}/${parser}.so" ]]; then
-          : # found in built-in dir — OK
+      if ! _parser_exists "${parser}"; then
+        # Fall back to the parser this one inherits from (e.g. jsonc → json)
+        parent_parser="${PARSER_INHERITS[${parser}]:-}"
+        if [[ -n "${parent_parser}" ]] && _parser_exists "${parent_parser}"; then
+          : # covered by inherited parser
         else
           PARSERS_MISSING+=("${parser}")
         fi

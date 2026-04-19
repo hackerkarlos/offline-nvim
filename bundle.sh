@@ -206,13 +206,14 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   # ─── Copy Mason packages ─────────────────────────────────────────────────────
   step "Copying Mason packages"
   info "Source: ${MASON_DIR}"
-  info "Resolving all symlinks for portability..."
-  # rsync -aL: resolves symlinks so targets are real files (no broken symlinks on
-  # target machine) and detects cycles (cp -rL would loop on circular symlinks).
+  # Preserve symlinks (rsync -a, cp -a). Mason's bin/* are symlinks to scripts
+  # inside packages/ that use relative require('./dist/...') paths — resolving
+  # the symlinks (rsync -aL) flattens the script into bin/ where relative paths
+  # no longer resolve. install.sh fixes the absolute symlink targets post-copy.
   if command -v rsync &>/dev/null; then
-    rsync -aL "${MASON_DIR}/" "${BUNDLE_DIR}/data/mason/"
+    rsync -a "${MASON_DIR}/" "${BUNDLE_DIR}/data/mason/"
   else
-    cp -rL "${MASON_DIR}/." "${BUNDLE_DIR}/data/mason/"
+    cp -a "${MASON_DIR}/." "${BUNDLE_DIR}/data/mason/"
   fi
   MASON_SIZE=$(du -sh "${BUNDLE_DIR}/data/mason" | cut -f1)
   ok "Mason packages copied (${MASON_SIZE})"
