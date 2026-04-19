@@ -184,6 +184,26 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   BUNDLE_SIZE=$(du -sh "${BUNDLE_FILE}" | cut -f1)
   ok "Found bundle: ${BUNDLE_FILE} (${BUNDLE_SIZE})"
 
+  # ─── Verify checksum ────────────────────────────────────────────────────
+  # If a .sha256 sidecar is present, verify the bundle before extracting.
+  # This catches transfer corruption and tampering. Absent sidecar is a
+  # warning, not a hard failure, so older bundles still install.
+  step "Verifying bundle integrity"
+  SHA_FILE="${BUNDLE_FILE}.sha256"
+  if [[ -f "${SHA_FILE}" ]]; then
+    # sha256sum -c expects paths relative to CWD — run from the bundle's dir so
+    # the basename recorded by bundle.sh resolves correctly.
+    if (cd "$(dirname "${BUNDLE_FILE}")" && sha256sum -c --status "${SHA_FILE}"); then
+      ok "SHA256 verified"
+    else
+      die "SHA256 check FAILED — bundle is corrupt or tampered. Re-transfer and retry."
+    fi
+  else
+    warn "No .sha256 sidecar found next to bundle — skipping integrity check"
+    warn "Expected: ${SHA_FILE}"
+    warn "For airgapped deployments, transfer the .sha256 file alongside the bundle"
+  fi
+
   # ─── Extract bundle to temp dir ─────────────────────────────────────────
   step "Extracting bundle"
   WORK_DIR=$(mktemp -d)
@@ -219,7 +239,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     EXISTING_NVIM_VERSION=$(nvim --version | head -1)
     EXISTING_NVIM_PATH=$(command -v nvim)
     info "Found existing Neovim: ${EXISTING_NVIM_VERSION} (${EXISTING_NVIM_PATH})"
-    if dpkg -l neovim &>/dev/null 2>&1; then
+    if dpkg -l neovim &>/dev/null; then
       HAS_APT_NVIM=true
       warn "Neovim is installed via apt (likely old version) — will be superseded by /usr/local/bin/nvim"
     fi
@@ -411,13 +431,20 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   cp -r "${MASON_SRC}" "${NVIM_DATA_DIR}/mason"
   ok "Mason packages installed"
 
-  # Newer nvim-treesitter installs parsers to site/parser (not lazy dir)
+  # Newer nvim-treesitter installs parsers to site/parser (not lazy dir).
+  # Use nullglob so the glob expands to nothing (not a literal '*.so') when the
+  # source dir has no .so files — otherwise cp would error under set -e.
   SITE_PARSER_SRC="${EXTRACT_DIR}/data/site-parser"
-  if [[ -d "${SITE_PARSER_SRC}" ]] && [[ -n "$(ls -A "${SITE_PARSER_SRC}" 2>/dev/null)" ]]; then
-    mkdir -p "${NVIM_DATA_DIR}/site/parser"
-    cp "${SITE_PARSER_SRC}/"*.so "${NVIM_DATA_DIR}/site/parser/"
-    SITE_PARSER_COUNT=$(find "${NVIM_DATA_DIR}/site/parser" -name "*.so" | wc -l)
-    ok "Installed ${SITE_PARSER_COUNT} Treesitter site parsers"
+  if [[ -d "${SITE_PARSER_SRC}" ]]; then
+    shopt -s nullglob
+    site_parsers=("${SITE_PARSER_SRC}"/*.so)
+    shopt -u nullglob
+    if [[ ${#site_parsers[@]} -gt 0 ]]; then
+      mkdir -p "${NVIM_DATA_DIR}/site/parser"
+      cp "${site_parsers[@]}" "${NVIM_DATA_DIR}/site/parser/"
+      SITE_PARSER_COUNT=$(find "${NVIM_DATA_DIR}/site/parser" -name "*.so" | wc -l)
+      ok "Installed ${SITE_PARSER_COUNT} Treesitter site parsers"
+    fi
   fi
 
   # ─── Fix Mason wrapper script paths ─────────────────────────────────────
@@ -437,12 +464,12 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     # Uses the same sed-escape helpers for safety.
     PACKAGES_DIR="${NVIM_DATA_DIR}/mason/packages"
     if [[ -d "${PACKAGES_DIR}" ]]; then
-      local_escaped_old="$(_sed_escape_lhs "${OLD_DATA_PATH}")"
-      local_escaped_new="$(_sed_escape_rhs "${NEW_DATA_PATH}")"
+      PKG_ESCAPED_OLD="$(_sed_escape_lhs "${OLD_DATA_PATH}")"
+      PKG_ESCAPED_NEW="$(_sed_escape_rhs "${NEW_DATA_PATH}")"
       PKG_FIXED=0
       while IFS= read -r f; do
         if grep -qF "${OLD_DATA_PATH}" "${f}" 2>/dev/null; then
-          sed -i "s|${local_escaped_old}|${local_escaped_new}|g" "${f}"
+          sed -i "s|${PKG_ESCAPED_OLD}|${PKG_ESCAPED_NEW}|g" "${f}"
           PKG_FIXED=$((PKG_FIXED + 1))
         fi
       done < <(find "${PACKAGES_DIR}" -type f \( -name "*.sh" -o -name "*.cmd" -o -name "*.bat" \) 2>/dev/null)

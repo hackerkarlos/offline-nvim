@@ -163,9 +163,11 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   info "Fetching: ${NVIM_RELEASE_URL}"
   # Use progress bar only when writing to a real terminal; --silent --show-error
   # avoids garbled output when stdout is piped or redirected (CI, tee, logs).
+  # -f: fail on HTTP errors (4xx/5xx) instead of writing the error body to disk.
   CURL_PROGRESS="--silent --show-error"
   [[ -t 1 ]] && CURL_PROGRESS="--progress-bar"
-  curl -L ${CURL_PROGRESS} "${NVIM_RELEASE_URL}" -o "${BUNDLE_DIR}/neovim/nvim-linux-x86_64.tar.gz"
+  curl -fL ${CURL_PROGRESS} "${NVIM_RELEASE_URL}" -o "${BUNDLE_DIR}/neovim/nvim-linux-x86_64.tar.gz" \
+    || die "Failed to download Neovim from ${NVIM_RELEASE_URL}"
   BUNDLED_NVIM_VERSION=$(tar -tzf "${BUNDLE_DIR}/neovim/nvim-linux-x86_64.tar.gz" 2>/dev/null | head -1 | cut -d/ -f1 || echo "unknown")
   ok "Downloaded: ${BUNDLED_NVIM_VERSION}"
 
@@ -272,6 +274,20 @@ EOF
   ARCHIVE_SIZE=$(du -sh "${FINAL_ARCHIVE}" | cut -f1)
   ok "Archive: ${FINAL_ARCHIVE} (${ARCHIVE_SIZE})"
 
+  # ─── Checksum ────────────────────────────────────────────────────────────────
+  # Write a sha256sum-compatible sidecar next to the archive. install.sh uses it
+  # to detect bundle corruption or tampering before extracting. Transferring the
+  # .sha256 via a separate channel (or comparing the printed hash out-of-band)
+  # protects against an attacker who modifies both in transit.
+  step "Computing checksum"
+  SHA_FILE="${FINAL_ARCHIVE}.sha256"
+  # Run from the archive directory so the sidecar records a basename (portable
+  # when the bundle is moved to another path on the target machine).
+  (cd "$(dirname "${FINAL_ARCHIVE}")" && sha256sum "$(basename "${FINAL_ARCHIVE}")" > "${SHA_FILE}")
+  SHA256=$(cut -d' ' -f1 < "${SHA_FILE}")
+  ok "SHA256: ${SHA256}"
+  ok "Checksum: ${SHA_FILE}"
+
   # ─── Done ────────────────────────────────────────────────────────────────────
   echo ""
   echo -e "${GREEN}${BOLD}╔══════════════════════════════════════════════╗${RESET}"
@@ -279,11 +295,13 @@ EOF
   echo -e "${GREEN}${BOLD}╚══════════════════════════════════════════════╝${RESET}"
   echo ""
   echo -e "  File:    ${BOLD}${FINAL_ARCHIVE}${RESET}  (${ARCHIVE_SIZE})"
+  echo -e "  SHA256:  ${SHA256}"
   echo ""
-  echo "  Transfer these two files to the airgapped machine:"
+  echo "  Transfer these files to the airgapped machine:"
   echo -e "    1. ${BOLD}${ARCHIVE_NAME}${RESET}"
-  echo -e "    2. ${BOLD}install.sh${RESET}"
-  echo -e "    3. ${BOLD}verify.sh${RESET}"
+  echo -e "    2. ${BOLD}${ARCHIVE_NAME}.sha256${RESET}  (integrity check — transfer separately)"
+  echo -e "    3. ${BOLD}install.sh${RESET}"
+  echo -e "    4. ${BOLD}verify.sh${RESET}"
   echo ""
   echo -e "  Then on the airgapped machine:"
   echo -e "    ${BOLD}chmod +x install.sh verify.sh${RESET}"

@@ -64,7 +64,7 @@ teardown() {
   [ "${status}" -eq 1 ]
   [[ "${output}" == *"lua-language-server"* ]]
   [[ "${output}" == *"pyright"* ]]
-  [[ "${output}" == *"dlv"* ]]
+  [[ "${output}" == *"ansible-lint"* ]]
 }
 
 @test "check_expected_mason_bins: counts symlinks as present" {
